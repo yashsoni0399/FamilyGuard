@@ -1,4 +1,3 @@
-```javascript
 import 'dotenv/config';
 
 import express from 'express';
@@ -772,4 +771,3 @@ try {
     console.error('MongoDB connection failed:', error.message);
     process.exit(1);
 }
-```
