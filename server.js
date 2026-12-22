@@ -191,6 +191,23 @@ locationSchema.index({
     recordedAt: -1
 });
 
+const remoteSessionSchema = new mongoose.Schema({
+    sessionId: { type: String, unique: true, required: true },
+    deviceId: { type: String, required: true, index: true },
+    parentId: { type: mongoose.Schema.Types.ObjectId, required: true, index: true },
+    mode: { type: String, enum: ['camera', 'microphone', 'screen'], required: true },
+    status: { type: String, enum: ['pending', 'approved', 'denied', 'ended', 'expired'], default: 'pending', index: true },
+    createdAt: { type: Date, default: Date.now },
+    expiresAt: { type: Date, required: true },
+    approvedAt: Date,
+    endedAt: Date,
+    offer: mongoose.Schema.Types.Mixed,
+    answer: mongoose.Schema.Types.Mixed,
+    parentCandidates: { type: [mongoose.Schema.Types.Mixed], default: [] },
+    childCandidates: { type: [mongoose.Schema.Types.Mixed], default: [] }
+}, { timestamps: true });
+remoteSessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
+
 const usageSchema = new mongoose.Schema({
     deviceId: String,
     parentId: mongoose.Schema.Types.ObjectId,
@@ -205,6 +222,7 @@ const Pair = mongoose.model('Pairing', pairingSchema);
 const Device = mongoose.model('Device', deviceSchema);
 const Location = mongoose.model('Location', locationSchema);
 const Usage = mongoose.model('Usage', usageSchema);
+const RemoteSession = mongoose.model('RemoteSession', remoteSessionSchema);
 
 // ========================================
 // HELPERS
@@ -713,6 +731,109 @@ app.get(
         }
     }
 );
+
+// ========================================
+// CONSENT-BASED REMOTE ASSISTANCE SIGNALING
+// These endpoints exchange WebRTC signaling only. They do not capture media.
+// ========================================
+
+app.post('/api/parent/devices/:id/sessions', parentAuth, async (req, res, next) => {
+    try {
+        const device = await Device.findOne({ deviceId: req.params.id, parentId: req.parentId });
+        if (!device) return res.status(404).json({ error: 'Device not found' });
+        const mode = String(req.body?.mode || '');
+        if (!['camera', 'microphone', 'screen'].includes(mode)) return res.status(400).json({ error: 'Mode must be camera, microphone or screen' });
+        const active = await RemoteSession.findOne({ deviceId: device.deviceId, status: { $in: ['pending', 'approved'] }, expiresAt: { $gt: new Date() } });
+        if (active) return res.status(409).json({ error: 'A remote assistance session is already active or awaiting approval' });
+        const session = await RemoteSession.create({ sessionId: randomBytes(18).toString('hex'), deviceId: device.deviceId, parentId: req.parentId, mode, expiresAt: new Date(Date.now() + 5 * 60 * 1000) });
+        res.status(201).json({ sessionId: session.sessionId, mode, status: session.status, expiresAt: session.expiresAt, message: 'Approval request sent. The child must approve it on their device.' });
+    } catch (error) { next(error); }
+});
+
+app.get('/api/device/sessions/pending', childAuth, async (req, res, next) => {
+    try {
+        await RemoteSession.updateMany({ deviceId: req.device.deviceId, status: 'pending', expiresAt: { $lte: new Date() } }, { $set: { status: 'expired' } });
+        const sessions = await RemoteSession.find({ deviceId: req.device.deviceId, status: 'pending', expiresAt: { $gt: new Date() } }).sort({ createdAt: -1 }).limit(5).select('sessionId mode status createdAt expiresAt').lean();
+        res.json({ sessions });
+    } catch (error) { next(error); }
+});
+
+app.post('/api/device/sessions/:sid/decision', childAuth, async (req, res, next) => {
+    try {
+        const decision = String(req.body?.decision || '');
+        if (!['approve', 'deny'].includes(decision)) return res.status(400).json({ error: 'Decision must be approve or deny' });
+        const session = await RemoteSession.findOne({ sessionId: req.params.sid, deviceId: req.device.deviceId, status: 'pending', expiresAt: { $gt: new Date() } });
+        if (!session) return res.status(404).json({ error: 'Request not found or expired' });
+        session.status = decision === 'approve' ? 'approved' : 'denied';
+        if (decision === 'approve') session.approvedAt = new Date();
+        await session.save();
+        res.json({ sessionId: session.sessionId, status: session.status, mode: session.mode });
+    } catch (error) { next(error); }
+});
+
+app.get('/api/parent/sessions/:sid', parentAuth, async (req, res, next) => {
+    try {
+        const session = await RemoteSession.findOne({ sessionId: req.params.sid, parentId: req.parentId }).select('-offer -answer -parentCandidates -childCandidates').lean();
+        if (!session) return res.status(404).json({ error: 'Session not found' });
+        if (session.status === 'pending' && session.expiresAt <= new Date()) {
+            await RemoteSession.updateOne({ _id: session._id }, { $set: { status: 'expired' } }); session.status = 'expired';
+        }
+        res.json({ session });
+    } catch (error) { next(error); }
+});
+
+// Offer/answer and ICE candidates are accepted only after child approval.
+app.put('/api/parent/sessions/:sid/signal', parentAuth, async (req, res, next) => {
+    try {
+        const session = await RemoteSession.findOne({ sessionId: req.params.sid, parentId: req.parentId, status: 'approved', expiresAt: { $gt: new Date() } });
+        if (!session) return res.status(403).json({ error: 'Session is not approved or has expired' });
+        if (req.body?.offer) session.offer = req.body.offer;
+        if (Array.isArray(req.body?.candidates)) session.parentCandidates.push(...req.body.candidates.slice(0, 30));
+        await session.save(); res.json({ ok: true });
+    } catch (error) { next(error); }
+});
+
+app.get('/api/parent/sessions/:sid/signal', parentAuth, async (req, res, next) => {
+    try {
+        const session = await RemoteSession.findOne({ sessionId: req.params.sid, parentId: req.parentId, status: 'approved' });
+        if (!session) return res.status(403).json({ error: 'Session is not approved' });
+        res.json({ answer: session.answer || null, candidates: session.childCandidates || [] });
+    } catch (error) { next(error); }
+});
+
+app.put('/api/device/sessions/:sid/signal', childAuth, async (req, res, next) => {
+    try {
+        const session = await RemoteSession.findOne({ sessionId: req.params.sid, deviceId: req.device.deviceId, status: 'approved', expiresAt: { $gt: new Date() } });
+        if (!session) return res.status(403).json({ error: 'Session is not approved or has expired' });
+        if (req.body?.answer) session.answer = req.body.answer;
+        if (Array.isArray(req.body?.candidates)) session.childCandidates.push(...req.body.candidates.slice(0, 30));
+        await session.save(); res.json({ ok: true });
+    } catch (error) { next(error); }
+});
+
+app.get('/api/device/sessions/:sid/signal', childAuth, async (req, res, next) => {
+    try {
+        const session = await RemoteSession.findOne({ sessionId: req.params.sid, deviceId: req.device.deviceId, status: 'approved' });
+        if (!session) return res.status(403).json({ error: 'Session is not approved' });
+        res.json({ offer: session.offer || null, candidates: session.parentCandidates || [] });
+    } catch (error) { next(error); }
+});
+
+app.post('/api/parent/sessions/:sid/end', parentAuth, async (req, res, next) => {
+    try {
+        const session = await RemoteSession.findOneAndUpdate({ sessionId: req.params.sid, parentId: req.parentId, status: { $in: ['pending', 'approved'] } }, { $set: { status: 'ended', endedAt: new Date() } }, { new: true });
+        if (!session) return res.status(404).json({ error: 'Active session not found' });
+        res.json({ ok: true, status: session.status });
+    } catch (error) { next(error); }
+});
+
+app.post('/api/device/sessions/:sid/end', childAuth, async (req, res, next) => {
+    try {
+        const session = await RemoteSession.findOneAndUpdate({ sessionId: req.params.sid, deviceId: req.device.deviceId, status: { $in: ['pending', 'approved'] } }, { $set: { status: 'ended', endedAt: new Date() } }, { new: true });
+        if (!session) return res.status(404).json({ error: 'Active session not found' });
+        res.json({ ok: true, status: session.status });
+    } catch (error) { next(error); }
+});
 
 // ========================================
 // 404 HANDLER
